@@ -317,7 +317,11 @@ acr122_pcsc_close(nfc_device *pnd)
 {
   pn53x_idle(pnd);
 
+#if defined (_WIN32)
+  SCardDisconnect(DRIVER_DATA(pnd)->hCard, SCARD_UNPOWER_CARD);
+#else
   SCardDisconnect(DRIVER_DATA(pnd)->hCard, SCARD_LEAVE_CARD);
+#endif
   acr122_pcsc_free_scardcontext();
 
   pn53x_data_free(pnd);
