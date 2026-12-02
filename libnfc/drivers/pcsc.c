@@ -349,7 +349,7 @@ static int pcsc_props_to_target(struct nfc_device *pnd, uint8_t it, const uint8_
             memcpy(pnt->nti.nai.abtUid, puid, szuid);
             pnt->nti.nai.szUidLen = szuid;
           }
-          if (is_pcsc_reader_vendor_feitian(pnd)) {
+          if (is_pcsc_reader_vendor_feitian(pnd) || (szatr >= 7 && patr[4] == 0x4F)) {
             uint8_t atqa[2];
             pcsc_get_atqa(pnd, atqa, sizeof(atqa));
             //ATQA Coding of NXP Contactless Card ICs
