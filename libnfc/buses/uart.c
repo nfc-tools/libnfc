@@ -36,6 +36,7 @@
 
 #include "uart.h"
 
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -123,11 +124,15 @@ uart_open(const char *pcPortName)
     uart_close_ext(sp, false);
     return INVALID_SERIAL_PORT;
   }
-  // Make sure the port is not claimed already
-  if (sp->termios_backup.c_iflag & CCLAIMED) {
+  /*
+   * CCLAIMED lives in termios and survives a crashed process, so the next open
+   * reports "already claimed" forever. flock() is dropped by the kernel on exit.
+   */
+  if (flock(sp->fd, LOCK_EX | LOCK_NB) < 0) {
     uart_close_ext(sp, false);
     return CLAIMED_SERIAL_PORT;
   }
+  sp->termios_backup.c_iflag &= ~CCLAIMED;
   // Copy the old terminal info struct
   sp->termios_new = sp->termios_backup;
 
@@ -303,13 +308,29 @@ uart_receive(serial_port sp, uint8_t *pbtRx, const size_t szRx, void *abort_p, i
 {
   int iAbortFd = abort_p ? *((int *)abort_p) : 0;
   int received_bytes_count = 0;
-  int available_bytes_count = 0;
   const int expected_bytes_count = (int)szRx;
   int res;
+  struct timeval deadline;
   fd_set rfds;
+
+  /*
+   * macOS USB-serial drivers (AppleUSBCHCOM / CH340) can wake select() and
+   * report FIONREAD == 0 while the rest of a short frame is still queued.
+   * A zero-length read used to abort the command. Spend the timeout on the
+   * whole read and pull bytes with read().
+   */
+  if (timeout > 0) {
+    gettimeofday(&deadline, NULL);
+    deadline.tv_sec += timeout / 1000;
+    deadline.tv_usec += (timeout % 1000) * 1000;
+    if (deadline.tv_usec >= 1000000) {
+      deadline.tv_sec += deadline.tv_usec / 1000000;
+      deadline.tv_usec %= 1000000;
+    }
+  }
+
   do {
 select:
-    // Reset file descriptor
     FD_ZERO(&rfds);
     FD_SET(UART_DATA(sp)->fd, &rfds);
 
@@ -318,47 +339,54 @@ select:
     }
 
     struct timeval timeout_tv;
+    struct timeval *tv = NULL;
     if (timeout > 0) {
-      timeout_tv.tv_sec = (timeout / 1000);
-      timeout_tv.tv_usec = ((timeout % 1000) * 1000);
+      struct timeval now;
+      gettimeofday(&now, NULL);
+      timeout_tv.tv_sec = deadline.tv_sec - now.tv_sec;
+      timeout_tv.tv_usec = deadline.tv_usec - now.tv_usec;
+      if (timeout_tv.tv_usec < 0) {
+        timeout_tv.tv_sec -= 1;
+        timeout_tv.tv_usec += 1000000;
+      }
+      if (timeout_tv.tv_sec < 0 || (timeout_tv.tv_sec == 0 && timeout_tv.tv_usec <= 0)) {
+        log_put(LOG_GROUP, LOG_CATEGORY, NFC_LOG_PRIORITY_DEBUG, "%s", "Timeout!");
+        return NFC_ETIMEOUT;
+      }
+      tv = &timeout_tv;
     }
 
-    res = select(MAX(UART_DATA(sp)->fd, iAbortFd) + 1, &rfds, NULL, NULL, timeout ? &timeout_tv : NULL);
+    res = select(MAX(UART_DATA(sp)->fd, iAbortFd) + 1, &rfds, NULL, NULL, tv);
 
     if ((res < 0) && (EINTR == errno)) {
-      // The system call was interupted by a signal and a signal handler was
-      // run.  Restart the interupted system call.
       goto select;
     }
 
-    // Read error
     if (res < 0) {
       log_put(LOG_GROUP, LOG_CATEGORY, NFC_LOG_PRIORITY_DEBUG, "Error: %s", strerror(errno));
       return NFC_EIO;
     }
-    // Read time-out
     if (res == 0) {
       log_put(LOG_GROUP, LOG_CATEGORY, NFC_LOG_PRIORITY_DEBUG, "%s", "Timeout!");
       return NFC_ETIMEOUT;
     }
 
-    if (FD_ISSET(iAbortFd, &rfds)) {
-      // Abort requested
+    if (iAbortFd && FD_ISSET(iAbortFd, &rfds)) {
       log_put(LOG_GROUP, LOG_CATEGORY, NFC_LOG_PRIORITY_DEBUG, "%s", "Abort!");
       close(iAbortFd);
       return NFC_EOPABORTED;
     }
 
-    // Retrieve the count of the incoming bytes
-    res = ioctl(UART_DATA(sp)->fd, FIONREAD, &available_bytes_count);
-    if (res != 0) {
+    res = read(UART_DATA(sp)->fd, pbtRx + received_bytes_count, (size_t)(expected_bytes_count - received_bytes_count));
+    if (res < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        continue;
+      }
+      log_put(LOG_GROUP, LOG_CATEGORY, NFC_LOG_PRIORITY_DEBUG, "Error: %s", strerror(errno));
       return NFC_EIO;
     }
-    // There is something available, read the data
-    res = read(UART_DATA(sp)->fd, pbtRx + received_bytes_count, MIN(available_bytes_count, (expected_bytes_count - received_bytes_count)));
-    // Stop if the OS has some troubles reading the data
-    if (res <= 0) {
-      return NFC_EIO;
+    if (res == 0) {
+      continue;
     }
     received_bytes_count += res;
 
