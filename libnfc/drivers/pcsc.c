@@ -370,8 +370,11 @@ static int pcsc_props_to_target(struct nfc_device *pnd, uint8_t it, const uint8_
             memcpy(pnt->nti.nai.abtAts, ats, ats_len);
             pnt->nti.nai.szAtsLen = ats_len;
           } else {
+            /* SAK_ISO14443_4_COMPLIANT */
             pnt->nti.nai.btSak = 0x20;
+            /* Choose TL, TA, TB, TC according to Mifare DESFire */
             memcpy(pnt->nti.nai.abtAts, "\x75\x77\x81\x02", 4);
+            /* copy historical bytes */
             memcpy(pnt->nti.nai.abtAts + 4, patr + 4, (uint8_t)(szatr - 5));
             pnt->nti.nai.szAtsLen = 4 + (uint8_t)(szatr - 5);
           }
