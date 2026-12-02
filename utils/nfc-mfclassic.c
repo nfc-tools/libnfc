@@ -269,25 +269,30 @@ unlock_card(bool write)
     }
   }
 
-  // reset reader
-  if (!unlocked) {
-    if (nfc_initiator_select_passive_target(pnd, nmMifare, nt.nti.nai.abtUid, nt.nti.nai.szUidLen, NULL) <= 0) {
-      printf("Error: tag was removed\n");
-      nfc_close(pnd);
-      nfc_exit(context);
-      exit(EXIT_FAILURE);
-    }
-    return true;
-  }
-  // Configure the CRC
+  // Restore normal framing before any further exchange. The previous path
+  // returned while CRC and easy framing were still off.
   if (nfc_device_set_property_bool(pnd, NP_HANDLE_CRC, true) < 0) {
     nfc_perror(pnd, "nfc_device_set_property_bool");
     return false;
   }
-  // Switch off raw send/receive methods
   if (nfc_device_set_property_bool(pnd, NP_EASY_FRAMING, true) < 0) {
     nfc_perror(pnd, "nfc_device_set_property_bool");
     return false;
+  }
+
+  if (!unlocked) {
+    /*
+     * HALT plus a failed 7-bit unlock leaves the card halted. Selecting it
+     * at once fails on readers that wake with REQA. Drop the field first.
+     */
+    if (nfc_initiator_init(pnd) < 0) {
+      nfc_perror(pnd, "nfc_initiator_init");
+      return false;
+    }
+    if (nfc_initiator_select_passive_target(pnd, nmMifare, NULL, 0, &nt) <= 0) {
+      printf("Error: tag was removed\n");
+      return false;
+    }
   }
   return true;
 }
@@ -480,10 +485,14 @@ write_card(bool write_block_zero)
             }
           }
           if (!nfc_initiator_mifare_cmd(pnd, MC_WRITE, uiBlock, &mp)) {
-            bFailure = true;
-            printf("Failure to write to data block %i\n", uiBlock);
+            if (uiBlock == 0 && dWrite) {
+              printf("Warning: block 0 was not written, UID stays unchanged. Continuing with the other blocks.\n");
+            } else {
+              bFailure = true;
+              printf("Failure to write to data block %i\n", uiBlock);
+            }
           }
-          if (uiBlock == 0 && dWrite) {
+          if (uiBlock == 0 && dWrite && !bFailure) {
             if (nfc_initiator_init(pnd) < 0) {
               nfc_perror(pnd, "nfc_initiator_init");
               nfc_close(pnd);
